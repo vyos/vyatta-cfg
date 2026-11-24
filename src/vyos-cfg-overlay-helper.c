@@ -88,8 +88,7 @@ static const char *OVL_OPTS = "index=off,metacopy=off,redirect_dir=off,xino=off"
  * opened relative to it and refusing symlinks, and from then on used through
  * descriptors so that what was checked is what is used.
  */
-static int cfg_fd = -1, tmp_fd = -1, work_fd = -1, active_fd = -1;
-static int lock_dir_fd = -1;
+static int cfg_fd = -1, tmp_fd = -1, work_fd = -1, lock_dir_fd = -1;
 static gid_t cfg_gid;
 
 /* without leading zeros, so that every session has one name only */
@@ -404,6 +403,7 @@ static int ovl_umount(const char *sid, uid_t uid)
 }
 
 static int clear_dir_at(int dfd, dev_t dev, uid_t owner);
+static int may_clear_dir(int fd, dev_t dev, uid_t owner);
 
 /* the active tree with the given identity: the current one, or a superseded
  * one kept for the sessions still stacked on it */
@@ -658,13 +658,16 @@ static int drop_entry(int up, const char *path, dev_t dev, uid_t owner)
     next = open_dir_at(dir, name);
     close(dir);
     if ((dir = next) < 0) goto out;
+    if (!may_clear_dir(dir, dev, owner)) {
+      errno = EPERM;
+      goto out;
+    }
     name = slash + 1;
   }
   if (unlinkat(dir, name, 0) == 0 || errno == ENOENT) {
     rc = 0;
   } else if ((next = open_dir_at(dir, name)) >= 0) {
-    struct stat st;
-    if (fstat(next, &st) == 0 && st.st_dev == dev
+    if (may_clear_dir(next, dev, owner)
         && clear_dir_at(next, dev, owner) == 0
         && unlinkat(dir, name, AT_REMOVEDIR) == 0)
       rc = 0;
@@ -822,15 +825,28 @@ out:
   return rc;
 }
 
-/* empty a tree the session's owner controls, as root. the owner can move
- * directories into it while this runs, so never follow one onto another
- * filesystem (a mounted session), into the configuration directories
- * themselves, or into anybody else's - only the owner's own and those root
- * wrote into the session through its mount. */
+/* whether root may empty a directory in a tree the session's owner controls.
+ * the owner can move directories into it meanwhile, so never one on another
+ * filesystem (a mounted session), the configuration root, session or work
+ * directories, or anybody else's - only the owner's own, those root wrote
+ * into the session through its mount, and those the whole configuration
+ * group may empty anyway: what the session copied up from an active tree,
+ * which belongs to whoever committed it. */
+static int may_clear_dir(int fd, dev_t dev, uid_t owner)
+{
+  struct stat st;
+  if (fstat(fd, &st) != 0 || st.st_dev != dev || same_inode(fd, tmp_fd)
+      || same_inode(fd, cfg_fd) || same_inode(fd, work_fd))
+    return 0;
+  return (st.st_uid == owner || st.st_uid == 0
+          || (st.st_gid == cfg_gid && (st.st_mode & S_IWGRP)
+              && !(st.st_mode & S_ISVTX)));
+}
+
+/* empty a tree the session's owner controls, as root (see may_clear_dir) */
 static int clear_dir_at(int dfd, dev_t dev, uid_t owner)
 {
   struct dirent *e;
-  struct stat st;
   DIR *d;
   int rc = 0, fd, dup_fd = dup(dfd);
   if (dup_fd < 0 || !(d = fdopendir(dup_fd))) {
@@ -841,10 +857,7 @@ static int clear_dir_at(int dfd, dev_t dev, uid_t owner)
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
     if (unlinkat(dfd, e->d_name, 0) == 0) continue;
     if ((fd = open_dir_at(dfd, e->d_name)) < 0) { rc = -1; continue; }
-    if (fstat(fd, &st) != 0 || st.st_dev != dev
-        || (st.st_uid != owner && st.st_uid != 0) || same_inode(fd, tmp_fd)
-        || same_inode(fd, cfg_fd) || same_inode(fd, work_fd)
-        || same_inode(fd, active_fd)) {
+    if (!may_clear_dir(fd, dev, owner)) {
       close(fd);
       rc = -1;
       continue;
@@ -878,7 +891,6 @@ static int ovl_clear(const char *sid, uid_t uid)
     fprintf(stderr, "session is mounted or cannot be examined\n");
     goto out;
   }
-  active_fd = open_dir_at(cfg_fd, ACTIVE_DIR);
   /* an unpredictable name, so nobody can occupy it beforehand */
   if (getrandom(rnd, sizeof(rnd), 0) != (ssize_t) sizeof(rnd)) {
     fprintf(stderr, "no randomness: %s\n", strerror(errno));
