@@ -97,6 +97,7 @@ const string UnionfsCstore::C_TAG_NAME = "node.tag";
 const string UnionfsCstore::C_VAL_NAME = "node.val";
 const string UnionfsCstore::C_DEF_NAME = "node.def";
 const string UnionfsCstore::C_COMMIT_LOCK_FILE = "/opt/vyatta/config/.lock";
+const string UnionfsCstore::C_TREE_LOCK_FILE = "/run/vyos-cfg-overlay-helper/tree.lock";
 
 
 ////// static
@@ -272,10 +273,11 @@ UnionfsCstore::UnionfsCstore(bool use_edit_level)
     if (getenv(C_ENV_CHANGE_ROOT.c_str())) {
       change_root = (C_DEF_CHANGE_PREFIX + sid);
     }
-    if (getenv(C_ENV_TMP_ROOT.c_str())) {
-      tmp_root = (C_DEF_TMP_PREFIX + sid);
-      init_commit_data();
-    }
+    /* the scratch directory holds the session's markers, which every process
+     * of the session must find in the same place - also one whose
+     * environment lacks it, as vyos-configd's does */
+    tmp_root = (C_DEF_TMP_PREFIX + sid);
+    init_commit_data();
   } else if (val) {
     output_internal("ignoring invalid config session environment [%s]\n",
                     val);
@@ -944,6 +946,8 @@ bool
 UnionfsCstore::refresh_session(int timeout_ms)
 {
   last_refresh_status = 0;
+  last_dropped.clear();
+  string dropped;
   if (!inSession()) {
     return false;
   }
@@ -955,12 +959,38 @@ UnionfsCstore::refresh_session(int timeout_ms)
     return false;
   }
   if (!session_current()) {
-    last_refresh_status = ovl_helper_status("refresh", session_id);
+    last_refresh_status = ovl_helper_status("refresh", session_id, &dropped);
   }
-  bool ok = (session_mounted() && session_current());
+  bool recorded = true;
+  if (last_refresh_status == 4) {
+    /* kept until the next commit, whatever ran into this, so that the
+     * commit can be refused once and the dropped edits reviewed first. with
+     * the list: this process' output may well go nowhere the user looks */
+    /* small enough to be read back in full at commit: beyond that, the
+     * record only says that there was more */
+    static const string more = "  ... and more\n";
+    struct stat ms;
+    size_t have = (stat(dropped_marker().path_cstr(), &ms) == 0)
+                  ? (size_t) ms.st_size : 0;
+    string add = dropped;
+    if (have + add.size() + more.size() > C_UNIONFS_MAX_FILE_SIZE) {
+      add = (have + more.size() <= C_UNIONFS_MAX_FILE_SIZE) ? more : "";
+    }
+    recorded = write_file(dropped_marker(), add, true);
+    last_dropped = add;
+    output_user("another session committed changes to the nodes listed "
+                "above, so this session's edits to them were dropped\n");
+  }
+  bool ok = (recorded && session_mounted() && session_current());
   if (!session_mounted()) {
     // unmounted, but not mounted again
     invalidate_session("updating it");
+  } else if (!recorded) {
+    /* nothing would stop the next commit before the dropped edits are
+     * reviewed, in this process or any other */
+    output_internal("cannot record dropped edits [%s]\n",
+                    dropped_marker().path_cstr());
+    invalidate_session("dropping edits to it");
   }
   unlock_session_exclusive();
   return ok;
@@ -985,7 +1015,40 @@ UnionfsCstore::prepareCommit()
     return false;
   }
   if (refresh_session(30000)) {
+    if (path_exists(dropped_marker())) {
+      string dropped;
+      if (!read_whole_file(dropped_marker(), dropped)) {
+        // kept: the commit stays refused until the list can be shown
+        output_user("edits to nodes another session changed were dropped, "
+                    "but their list cannot be read; review the session, then "
+                    "remove [%s] to commit\n", dropped_marker().path_cstr());
+        return false;
+      }
+      // what this very refresh dropped was listed already, and came last
+      bool listed = (last_refresh_status == 4);
+      if (listed && dropped.size() >= last_dropped.size()
+          && dropped.compare(dropped.size() - last_dropped.size(),
+                             string::npos, last_dropped) == 0) {
+        dropped.erase(dropped.size() - last_dropped.size());
+      }
+      if (dropped.empty()) {
+        output_user("edits to nodes another session changed were dropped "
+                    "(listed above); review and re-apply them, then commit "
+                    "again\n");
+      } else {
+        output_user("edits to these nodes%s were dropped, as another session "
+                    "changed them:\n%sreview and re-apply them, then commit "
+                    "again\n", listed ? ", and those listed above," : "",
+                    dropped.c_str());
+      }
+      unlink(dropped_marker().path_cstr());
+      return false;
+    }
     return true;
+  }
+  if (session_lost) {
+    // already told
+    return false;
   }
   if (last_refresh_status == 3) {
     output_user("the active configuration was changed by another session, "
@@ -1298,12 +1361,16 @@ UnionfsCstore::commitConfig(commit::PrioNode& node)
     staged = false;
   }
 
+  int trees = staged ? lock_trees() : -1;
   if (staged
       && syscall(SYS_renameat2, AT_FDCWD, new_active.path_cstr(),
                  AT_FDCWD, active_root.path_cstr(), RENAME_EXCHANGE) != 0) {
     output_internal("failed to swap in new active config [%s][%s]\n",
                     strerror(errno), new_active.path_cstr());
     staged = false;
+  }
+  if (trees >= 0) {
+    close(trees);
   }
   if (!staged) {
     // never swapped in, so nothing can be stacked on it
@@ -1357,8 +1424,32 @@ UnionfsCstore::commitConfig(commit::PrioNode& node)
   } catch (const fs::filesystem_error& e) {
     output_internal("failed to remove temp directories [%s]\n", e.what());
   }
-  remove_unused_active_trees();
+  // without the lock a refresh may be moving a session onto one of them
+  if ((trees = lock_trees()) >= 0) {
+    remove_unused_active_trees();
+    close(trees);
+  }
   return true;
+}
+
+/* held exclusively while the set of active trees changes: one swapped in,
+ * unused ones removed. the overlay helper holds it shared from comparing a
+ * session with the active tree until the session is mounted on it, so that
+ * the tree compared is the tree mounted. never held across a helper call. */
+int
+UnionfsCstore::lock_trees()
+{
+  // created by the helper, which mounted this session
+  int fd = open(C_TREE_LOCK_FILE.c_str(),
+                O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0 || !_flock_wait(fd, LOCK_EX, 30000)) {
+    output_internal("cannot lock the active trees [%s]\n", strerror(errno));
+    if (fd >= 0) {
+      close(fd);
+    }
+    return -1;
+  }
+  return fd;
 }
 
 /* superseded active trees are kept while a mounted session is stacked on one
@@ -2328,21 +2419,53 @@ UnionfsCstore::run_ovl_helper(const char *op, const string& sid)
 
 // exit status of the helper, -1 if it did not run to completion
 int
-UnionfsCstore::ovl_helper_status(const char *op, const string& sid)
+UnionfsCstore::ovl_helper_status(const char *op, const string& sid,
+                                 string *output)
 {
   if (sid.empty()) {
     output_internal("no session for overlay %s\n", op);
     return -1;
   }
-  pid_t p = fork();
-  if (p < 0) {
+  /* what the helper has for the user comes on its stdout, which while a CLI
+   * operation runs would otherwise go to the operation's log */
+  int out[2];
+  if (pipe2(out, O_CLOEXEC) != 0) {
     output_internal("cannot run the overlay helper [%s]\n", strerror(errno));
     return -1;
   }
+  pid_t p = fork();
+  if (p < 0) {
+    output_internal("cannot run the overlay helper [%s]\n", strerror(errno));
+    close(out[0]);
+    close(out[1]);
+    return -1;
+  }
   if (p == 0) {
+    if (dup2(out[1], STDOUT_FILENO) < 0) {
+      _exit(127);
+    }
     execl(C_OVL_HELPER.c_str(), "vyos-cfg-overlay-helper", op, sid.c_str(),
           (char *) NULL);
     _exit(127);
+  }
+  close(out[1]);
+  // read to the end before waiting, or a long message could block the helper
+  string message;
+  char buf[4096];
+  ssize_t n;
+  while ((n = read(out[0], buf, sizeof(buf))) != 0) {
+    if (n > 0) {
+      message.append(buf, n);
+    } else if (errno != EINTR) {
+      break;
+    }
+  }
+  close(out[0]);
+  if (!message.empty()) {
+    output_user("%s", message.c_str());
+  }
+  if (output) {
+    *output = message;
   }
   int st = 0;
   if (waitpid(p, &st, 0) < 0 || !WIFEXITED(st)) {
