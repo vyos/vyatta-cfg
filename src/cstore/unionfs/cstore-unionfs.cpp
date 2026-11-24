@@ -526,6 +526,8 @@ UnionfsCstore::setupSession()
         || !do_mount(change_root, active_root, work_root)) {
       return false;
     }
+    // no edits, so none dropped either
+    unlink(dropped_marker().path_cstr());
     unlink(reset_marker.path_cstr());
   } else if (!path_is_directory(work_root)) {
     output_internal("setup session not dir [%s]\n", work_root.path_cstr());
@@ -557,6 +559,9 @@ UnionfsCstore::setupSession()
       if ((reset && !run_ovl_helper("clear", session_id))
           || !do_mount(change_root, active_root, work_root)) {
         return false;
+      }
+      if (reset) {
+        unlink(dropped_marker().path_cstr());
       }
     } else {
       // best effort, a commit insists on it
@@ -952,13 +957,30 @@ UnionfsCstore::refresh_session(int timeout_ms)
     return false;
   }
   if (session_current()) {
+    /* a remount left for later is not wanted on the current tree: the
+     * commit that asked for it never swapped its tree in. a commit names its
+     * tree before the swap, though, and holds the session lock throughout;
+     * the marker is only stale once nobody else holds it */
+    if (path_exists(remount_marker()) && !_slock.exclusive
+        && lock_session_exclusive(0)) {
+      if (session_current()) {
+        unlink(remount_marker().path_cstr());
+      }
+      unlock_session_exclusive();
+    }
     return true;
   }
   if (!lock_session_exclusive(timeout_ms)) {
     last_refresh_status = 3;
     return false;
   }
-  if (!session_current()) {
+  int published = path_exists(remount_marker()) ? remount_published() : 0;
+  if (published > 0) {
+    finish_deferred_remount();
+  } else if (published < 0) {
+    // left as it is, to be told by a later operation
+    last_refresh_status = 5;
+  } else if (!session_current()) {
     last_refresh_status = ovl_helper_status("refresh", session_id, &dropped);
   }
   bool recorded = true;
@@ -994,6 +1016,128 @@ UnionfsCstore::refresh_session(int timeout_ms)
   }
   unlock_session_exclusive();
   return ok;
+}
+
+/* remount the session on a fresh upper layer over the active tree, and with
+ * restore put back what the working copy taken beforehand (tmp_work_root)
+ * holds beyond it: what a commit left uncommitted. */
+bool
+UnionfsCstore::remount_fresh(bool restore)
+{
+  if (!do_umount(work_root)) {
+    return false;
+  }
+  /* the upper layer can hold nodes this user may not remove (anything
+   * written by root through the merged mount), hence the helper. */
+  if (!run_ovl_helper("clear", session_id)) {
+    output_internal("failed to clear [%s]\n", change_root.path_cstr());
+    return false;
+  }
+  if (!do_mount(change_root, active_root, work_root)) {
+    return false;
+  }
+  return (!restore || sync_dir(tmp_work_root, work_root, work_root));
+}
+
+/* whether the remount on record is for a commit that swapped its tree in:
+ * cut short before that, it left the tree staged under its own name. then
+ * nothing was published (0), and the session is refreshed as usual; the
+ * marker goes, and with it the hold on the staged tree. -1 if that cannot be
+ * told now, which leaves everything as it is. */
+int
+UnionfsCstore::remount_published()
+{
+  string record, staged;
+  read_whole_file(remount_marker(), record);
+  size_t nl = record.find('\n');
+  if (nl == string::npos) {
+    return 1;
+  }
+  staged = record.substr(nl + 1);
+  staged = staged.substr(0, staged.find('\n'));
+  string prefix = active_root.path_cstr() + string(".new.");
+  if (staged.compare(0, prefix.length(), prefix) != 0) {
+    return 1;
+  }
+  // no commit swaps or removes a tree meanwhile
+  int trees = lock_trees();
+  if (trees < 0) {
+    return -1;
+  }
+  struct stat ss;
+  char id[64] = "";
+  if (lstat(staged.c_str(), &ss) == 0 && S_ISDIR(ss.st_mode)) {
+    snprintf(id, sizeof(id), "%lu:%lu", (unsigned long) ss.st_dev,
+             (unsigned long) ss.st_ino);
+  }
+  bool unpublished = (id[0] && record.compare(0, nl, id) == 0);
+  close(trees);
+  if (unpublished) {
+    unlink(remount_marker().path_cstr());
+  }
+  return unpublished ? 0 : 1;
+}
+
+/* the remount a commit had to leave, done with the session lock held
+ * exclusively. the session still stacks on the tree the commit replaced,
+ * with everything it committed in its upper layer, so its working view now
+ * differs from the committed tree only by what is still pending. that is
+ * kept - unless another commit came in between, as the view would then also
+ * revert that one. */
+void
+UnionfsCstore::finish_deferred_remount()
+{
+  string committed;
+  struct stat as;
+  char id[64] = "";
+  // the remount loses it, while the committed config is still unsaved
+  bool unsaved = sessionUnsaved();
+  read_whole_file(remount_marker(), committed);
+  committed = committed.substr(0, committed.find('\n'));
+  if (stat(active_root.path_cstr(), &as) == 0) {
+    snprintf(id, sizeof(id), "%lu:%lu", (unsigned long) as.st_dev,
+             (unsigned long) as.st_ino);
+  }
+  bool keep = (id[0] && committed == id);
+  bool ok = false;
+  try {
+    if (keep) {
+      if (path_exists(tmp_work_root)) {
+        fs::remove_all(tmp_work_root.path_cstr());
+      }
+      recursive_copy_dir(work_root, tmp_work_root, true);
+    }
+    ok = remount_fresh(false);
+    if (ok && keep) {
+      /* another commit can replace the committed tree before the mount, and
+       * the copy would then revert it: restore only onto the tree the helper
+       * recorded as mounted */
+      FsPath rec = ovl_work_root;
+      rec.push("lower");
+      string mounted;
+      keep = (read_whole_file(rec, mounted) && mounted == committed);
+      if (keep) {
+        ok = sync_dir(tmp_work_root, work_root, work_root);
+      }
+    }
+    if (path_exists(tmp_work_root)) {
+      fs::remove_all(tmp_work_root.path_cstr());
+    }
+  } catch (const fs::filesystem_error& e) {
+    output_internal("deferred remount failed [%s]\n", e.what());
+  }
+  unlink(remount_marker().path_cstr());
+  if (ok && unsaved && !markSessionUnsaved()) {
+    output_user("the configuration is not saved, and this session no "
+                "longer says so\n");
+  }
+  if (!ok) {
+    invalidate_session("commit");
+  } else if (!keep) {
+    output_user("this session was in use when it committed, and the active "
+                "configuration has changed since; its uncommitted edits were "
+                "discarded\n");
+  }
 }
 
 bool
@@ -1050,7 +1194,10 @@ UnionfsCstore::prepareCommit()
     // already told
     return false;
   }
-  if (last_refresh_status == 3) {
+  if (last_refresh_status == 5) {
+    output_user("this session committed, and whether that took effect cannot "
+                "be told right now; retry\n");
+  } else if (last_refresh_status == 3) {
     output_user("the active configuration was changed by another session, "
                 "and this session cannot be updated while it is in use; "
                 "retry when nothing is using it\n");
@@ -1300,27 +1447,6 @@ UnionfsCstore::commitConfig(commit::PrioNode& node)
     output_user("config session changed during commit\n");
     return false;
   }
-  // make a copy of current "work" dir
-  try {
-    if (path_exists(tmp_work_root)) {
-      output_internal("rm[%s]\n", tmp_work_root.path_cstr());
-      if (fs::remove_all(tmp_work_root.path_cstr()) < 1) {
-        output_internal("rm tw failed\n");
-        return false;
-      }
-    }
-    output_internal("cp[%s]->[%s]\n", work_root.path_cstr(),
-                    tmp_work_root.path_cstr());
-
-    recursive_copy_dir(work_root, tmp_work_root, true);
-  } catch (const fs::filesystem_error& e) {
-    output_internal("cp w->tw failed[%s]\n", e.what());
-    return false;
-  } catch (...) {
-    output_internal("cp w->tw failed[unknown exception]\n");
-    return false;
-  }
-
   if (!construct_commit_active(node)) {
     return false;
   }
@@ -1361,6 +1487,23 @@ UnionfsCstore::commitConfig(commit::PrioNode& node)
     staged = false;
   }
 
+  /* named before the swap: a commit cut short after it leaves its session on
+   * the replaced tree, with everything committed in its upper layer, and a
+   * refresh would report all of that as edits dropped for a newer commit */
+  if (staged) {
+    struct stat ns;
+    char id[64] = "";
+    if (stat(new_active.path_cstr(), &ns) == 0) {
+      snprintf(id, sizeof(id), "%lu:%lu", (unsigned long) ns.st_dev,
+               (unsigned long) ns.st_ino);
+    }
+    if (!id[0] || !write_file(remount_marker(),
+                              string(id) + "\n" + new_active.path_cstr())) {
+      output_internal("cannot mark the session for remount [%s]\n",
+                      remount_marker().path_cstr());
+      staged = false;
+    }
+  }
   int trees = staged ? lock_trees() : -1;
   if (staged
       && syscall(SYS_renameat2, AT_FDCWD, new_active.path_cstr(),
@@ -1373,6 +1516,7 @@ UnionfsCstore::commitConfig(commit::PrioNode& node)
     close(trees);
   }
   if (!staged) {
+    unlink(remount_marker().path_cstr());
     // never swapped in, so nothing can be stacked on it
     try {
       fs::remove_all(new_active.path_cstr());
@@ -1389,35 +1533,42 @@ UnionfsCstore::commitConfig(commit::PrioNode& node)
    * commit never touches them, as unmounting a session can lose a change
    * that is being written into it at that moment.
    */
-  bool restored = false;
   /* the upper layer holds everything just committed. left in place it would
    * be re-applied over later commits, so the session is remounted on a
-   * fresh one in any case - preferably once nothing else is working on it.
-   * something that is, concurrently with this commit, is racing it anyway. */
-  if (!lock_session_exclusive(30000)) {
-    output_internal("session still in use, remounting after commit anyway\n");
-  }
-  if (!do_umount(work_root)) {
-    output_user("configuration committed, but ");
-    invalidate_session("commit");
-  } else if (!run_ovl_helper("clear", session_id)) {
-    /* the upper layer can hold nodes this user may not remove (anything
-     * written by root through the merged mount), hence the helper.
-     */
-    output_internal("failed to clear [%s]\n", change_root.path_cstr());
-    output_user("configuration committed, but ");
-    invalidate_session("commit");
-  } else if (!do_mount(change_root, active_root, work_root)) {
-    output_user("configuration committed, but ");
-    invalidate_session("commit");
-  } else {
-    restored = sync_dir(tmp_work_root, work_root, work_root);
-    if (!restored) {
+   * fresh one - once nothing else is working on it: remounting under
+   * something that is would lose what it writes. failing that, the session
+   * is left as it is and remounted by its next operation (see
+   * finish_deferred_remount()). */
+  if (lock_session_exclusive(30000)) {
+    /* the copy to restore from is taken under the same lock as the remount,
+     * so nothing written to the session in between is lost. the session
+     * still stacks on the tree just replaced, and no other commit can come
+     * in meanwhile, so the copy differs from what was committed only by
+     * what is still pending */
+    bool copied = false;
+    try {
+      if (path_exists(tmp_work_root)) {
+        fs::remove_all(tmp_work_root.path_cstr());
+      }
+      recursive_copy_dir(work_root, tmp_work_root, true);
+      copied = true;
+    } catch (const fs::filesystem_error& e) {
+      output_internal("cp w->tw failed[%s]\n", e.what());
+    }
+    if (!copied || !remount_fresh(true)) {
       output_user("configuration committed, but ");
       invalidate_session("commit");
     }
+    unlock_session_exclusive();
+  } else if (!path_exists(remount_marker())) {
+    /* recorded before the swap, and kept: nothing removes it while this
+     * commit holds the session */
+    output_user("configuration committed, but this session is in use and "
+                "could not be updated; please leave and re-enter "
+                "configuration mode\n");
+  } else {
+    output_internal("session in use, remounting it on its next use\n");
   }
-  unlock_session_exclusive();
   try {
     fs::remove_all(tmp_work_root.path_cstr());
     fs::remove_all(tmp_active_root.path_cstr());
@@ -2484,7 +2635,12 @@ UnionfsCstore::do_mount(const FsPath& rwdir, const FsPath& rdir,
                         const FsPath& mdir)
 {
   (void) rwdir; (void) rdir; (void) mdir;
-  return run_ovl_helper("mount", session_id);
+  if (!run_ovl_helper("mount", session_id)) {
+    return false;
+  }
+  // on the current tree, so no remount is left to do
+  unlink(remount_marker().path_cstr());
+  return true;
 }
 
 /* once unmounted and not remounted, the working root is a bare empty
