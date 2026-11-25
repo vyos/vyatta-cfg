@@ -36,6 +36,7 @@
 #include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/xattr.h>
 #include <time.h>
@@ -64,6 +65,7 @@
 /* per-session files in the session's work directory base */
 #define CURRENT_FILE "current"  /* work directory generation of the mount */
 #define LOWER_FILE   "lower"    /* identity of the active tree it stacks on */
+#define DEVICE_FILE  "device"   /* of a detached overlay, per generation */
 
 /* the marker of a deactivated configuration node */
 #define DISABLE_MARKER ".disable"
@@ -264,6 +266,173 @@ static int new_workdir(const char *sid)
   return fd;
 }
 
+static void mark_device(dev_t dev, const dev_t *devs, int *used, int n)
+{
+  int i;
+  for (i = 0; i < n; i++) if (devs[i] == dev) used[i] = 1;
+}
+
+static int open_proc_dir(int at, const char *name)
+{
+  return openat(at, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+}
+
+/* a process that went away meanwhile uses nothing */
+static int gone(void)
+{
+  return (errno == ENOENT || errno == ESRCH);
+}
+
+/* the device of what a /proc link refers to */
+static int mark_link(int dfd, const char *name, const dev_t *devs, int *used,
+                     int n)
+{
+  struct stat st;
+  if (fstatat(dfd, name, &st, 0) == 0) mark_device(st.st_dev, devs, used, n);
+  else if (!gone()) return -1;
+  return 0;
+}
+
+/* the devices listed in a process' maps (hexadecimal) or mountinfo */
+static int mark_listed(int pfd, const char *name, int hex, const dev_t *devs,
+                       int *used, int n)
+{
+  char line[512];
+  unsigned int ma, mi;
+  int fd, at_start = 1;
+  FILE *f;
+  if ((fd = openat(pfd, name, O_RDONLY | O_CLOEXEC)) < 0)
+    return gone() ? 0 : -1;
+  if (!(f = fdopen(fd, "r"))) {
+    close_keep_errno(fd);
+    return -1;
+  }
+  while (fgets(line, sizeof(line), f)) {
+    if (at_start && sscanf(line, hex ? "%*s %*s %*s %x:%x" : "%*s %*s %u:%u",
+                           &ma, &mi) == 2)
+      mark_device(makedev(ma, mi), devs, used, n);
+    at_start = (strchr(line, '\n') != NULL);
+  }
+  fclose(f);
+  return 0;
+}
+
+/* the working and root directories and open files of every thread */
+static int mark_threads(int pfd, const dev_t *devs, int *used, int n)
+{
+  struct dirent *t, *e;
+  DIR *tasks, *fds;
+  int tdir, tfd, fdir, rc = 0;
+  if ((tdir = open_proc_dir(pfd, "task")) < 0)
+    return gone() ? 0 : -1;
+  if (!(tasks = fdopendir(tdir))) {
+    close_keep_errno(tdir);
+    return -1;
+  }
+  while (rc == 0 && (t = readdir(tasks))) {
+    if (!valid_number(t->d_name)) continue;
+    if ((tfd = open_proc_dir(tdir, t->d_name)) < 0) {
+      if (!gone()) rc = -1;
+      continue;
+    }
+    if (mark_link(tfd, "cwd", devs, used, n) != 0
+        || mark_link(tfd, "root", devs, used, n) != 0) {
+      rc = -1;
+    } else if ((fdir = open_proc_dir(tfd, "fd")) < 0) {
+      if (!gone()) rc = -1;
+    } else if (!(fds = fdopendir(fdir))) {
+      close(fdir);
+      rc = -1;
+    } else {
+      while (rc == 0 && (e = readdir(fds)))
+        if (valid_number(e->d_name))
+          rc = mark_link(fdir, e->d_name, devs, used, n);
+      closedir(fds);
+    }
+    close(tfd);
+  }
+  closedir(tasks);
+  return rc;
+}
+
+/* which of the devices anything still uses: a file, working or root directory
+ * or mapping on it, or a mount of it in any namespace. a lazily detached
+ * overlay lives exactly as long as that. -1 if it cannot be told. */
+static int devices_in_use(const dev_t *devs, int *used, int n)
+{
+  static ino_t seen[1024];
+  struct dirent *p;
+  struct stat ns;
+  DIR *proc;
+  int pfd, i, nseen = 0, rc = 0;
+  memset(used, 0, n * sizeof(*used));
+  if (!(proc = opendir("/proc"))) return -1;
+  while (rc == 0 && (p = readdir(proc))) {
+    if (!valid_number(p->d_name)) continue;
+    if ((pfd = open_proc_dir(dirfd(proc), p->d_name)) < 0) {
+      if (!gone()) rc = -1;
+      continue;
+    }
+    rc = mark_threads(pfd, devs, used, n);
+    if (rc == 0) rc = mark_listed(pfd, "maps", 1, devs, used, n);
+    /* each mount namespace once */
+    if (rc == 0 && fstatat(pfd, "ns/mnt", &ns, 0) != 0) {
+      if (!gone()) rc = -1;
+    } else if (rc == 0) {
+      for (i = 0; i < nseen && seen[i] != ns.st_ino; i++);
+      if (i == nseen) {
+        if (nseen < (int) (sizeof(seen) / sizeof(seen[0])))
+          seen[nseen++] = ns.st_ino;
+        rc = mark_listed(pfd, "mountinfo", 0, devs, used, n);
+      }
+    }
+    close(pfd);
+  }
+  closedir(proc);
+  return rc;
+}
+
+/* release the records of the session's detached overlays that are gone, and
+ * their work directories. one that cannot be told to be gone keeps its tree:
+ * removed under it, what it shows would be undefined. */
+static void release_gone_pins(int base)
+{
+  static unsigned long gens[MAX_GEN];
+  static dev_t devs[MAX_GEN];
+  static int used[MAX_GEN];
+  char rec[RECBUF], name[32];
+  unsigned long long dev;
+  struct dirent *e;
+  DIR *d;
+  int i, n = 0, dup_fd = dup(base);
+  if (dup_fd < 0 || !(d = fdopendir(dup_fd))) {
+    close_keep_errno(dup_fd);
+    return;
+  }
+  rewinddir(d);  // a dup shares its position with the original
+  while (n < MAX_GEN && (e = readdir(d))) {
+    const char *gen = e->d_name + strlen(DEVICE_FILE) + 1;
+    if (strncmp(e->d_name, DEVICE_FILE ".", strlen(DEVICE_FILE) + 1)
+        || !valid_number(gen))
+      continue;
+    read_small_file(base, e->d_name, rec, sizeof(rec));
+    if (sscanf(rec, "%llu", &dev) != 1) continue;
+    gens[n] = strtoul(gen, NULL, 10);
+    devs[n++] = (dev_t) dev;
+  }
+  closedir(d);
+  if (n == 0 || devices_in_use(devs, used, n) != 0) return;
+  for (i = 0; i < n; i++) {
+    if (used[i]) continue;
+    snprintf(name, sizeof(name), "%s.%lu", LOWER_FILE, gens[i]);
+    unlinkat(base, name, 0);
+    snprintf(name, sizeof(name), "%lu", gens[i]);
+    rm_rf_at(base, name);
+    snprintf(name, sizeof(name), "%s.%lu", DEVICE_FILE, gens[i]);
+    unlinkat(base, name, 0);
+  }
+}
+
 /* release the work directory of an overlay that is gone, and the record of
  * what it stacked on. with no detached overlays left, the base goes too. */
 static void drop_current_workdir(const char *sid)
@@ -275,18 +444,33 @@ static void drop_current_workdir(const char *sid)
   if (valid_number(gen_name)) rm_rf_at(base, gen_name);
   unlinkat(base, CURRENT_FILE, 0);
   unlinkat(base, LOWER_FILE, 0);
+  release_gone_pins(base);
   close(base);
   unlinkat(work_fd, sid, AT_REMOVEDIR);
 }
 
-/* a detached overlay keeps its work directory; it is no longer the session's */
-static void forget_current_workdir(const char *sid)
+/* a detached overlay keeps its work directory; it is no longer the session's.
+ * it keeps using its tree as well, so the record of that stays, per
+ * generation, and keeps the tree from being removed as unused - along with
+ * the overlay's device, by which it is told once it is gone */
+static void forget_current_workdir(const char *sid, dev_t dev)
 {
+  char gen_name[16], kept[32], text[32];
   int base = open_session_base(sid, 0);
   if (base < 0) return;
+  read_small_file(base, CURRENT_FILE, gen_name, sizeof(gen_name));
+  snprintf(kept, sizeof(kept), "%s.%s", LOWER_FILE, gen_name);
+  if (!valid_number(gen_name) || renameat(base, LOWER_FILE, base, kept) != 0) {
+    unlinkat(base, LOWER_FILE, 0);
+  } else if (dev != 0) {
+    snprintf(kept, sizeof(kept), "%s.%s", DEVICE_FILE, gen_name);
+    snprintf(text, sizeof(text), "%llu", (unsigned long long) dev);
+    write_small_file(base, kept, text);
+  }
   unlinkat(base, CURRENT_FILE, 0);
-  unlinkat(base, LOWER_FILE, 0);
+  release_gone_pins(base);
   close(base);
+  unlinkat(work_fd, sid, AT_REMOVEDIR);
 }
 
 static void format_identity(int fd, char *buf, size_t size)
@@ -316,16 +500,25 @@ static int umount_session(const char *sid, int flags)
  * then be removed as unused - so it is checked afterwards and the mount
  * redone on the replacement.
  */
+static int lock_trees(void);
+
 static int ovl_mount(const char *sid, uid_t uid)
 {
   char target[FDBUF], opts[OPTSBUF], rec[RECBUF];
   int mnt_fd, upper_fd, active, cur, work, base, attempt, rc = 1;
+  int trees = -1;
   if (open_session(sid, uid, &mnt_fd, &upper_fd) != 0) {
     fprintf(stderr, "not a usable session: %s\n", strerror(errno));
     return 1;
   }
   if (is_mounted(mnt_fd) != 0) {
     fprintf(stderr, "session is already mounted\n");
+    goto out;
+  }
+  /* from opening the tree until it is recorded, or the mount undone, no
+   * commit may swap it out or remove it as unused */
+  if ((trees = lock_trees()) < 0) {
+    fprintf(stderr, "cannot lock the active trees: %s\n", strerror(errno));
     goto out;
   }
   /* not mounted, yet a work directory may be on record: the previous overlay
@@ -374,6 +567,7 @@ static int ovl_mount(const char *sid, uid_t uid)
     drop_current_workdir(sid);
   }
 out:
+  close_keep_errno(trees);
   close(mnt_fd);
   close(upper_fd);
   return rc;
@@ -381,7 +575,9 @@ out:
 
 static int ovl_umount(const char *sid, uid_t uid)
 {
-  int mnt_fd, upper_fd;
+  struct stat ms;
+  dev_t dev = 0;
+  int mnt_fd, upper_fd, trees, rc = 1;
   if (open_session(sid, uid, &mnt_fd, &upper_fd) != 0) {
     fprintf(stderr, "not a usable session: %s\n", strerror(errno));
     return 1;
@@ -392,14 +588,36 @@ static int ovl_umount(const char *sid, uid_t uid)
     drop_current_workdir(sid);
     return 0;
   }
-  /* a detached overlay keeps its upper layer, so callers that mount again
-   * must do so on a fresh one (see ovl_clear) */
-  if (errno != EBUSY || umount_session(sid, MNT_DETACH) != 0) {
+  if (errno != EBUSY) {
     fprintf(stderr, "overlay umount failed: %s\n", strerror(errno));
     return 1;
   }
-  forget_current_workdir(sid);
-  return 0;
+  /* detached, the session no longer pins its tree; until its record is kept
+   * for the detached overlay, no commit may remove the tree as unused */
+  if ((trees = lock_trees()) < 0) {
+    fprintf(stderr, "cannot lock the active trees: %s\n", strerror(errno));
+    return 1;
+  }
+  /* the overlay's own device, taken through the mount point while mounted */
+  {
+    char name[NAMEBUF];
+    int root;
+    snprintf(name, sizeof(name), "%s%s", WORK_PREFIX, sid);
+    if ((root = open_dir_at(tmp_fd, name)) >= 0) {
+      if (is_mounted(root) == 1 && fstat(root, &ms) == 0) dev = ms.st_dev;
+      close(root);
+    }
+  }
+  /* a detached overlay keeps its upper layer, so callers that mount again
+   * must do so on a fresh one (see ovl_clear) */
+  if (umount_session(sid, MNT_DETACH) != 0) {
+    fprintf(stderr, "overlay umount failed: %s\n", strerror(errno));
+  } else {
+    forget_current_workdir(sid, dev);
+    rc = 0;
+  }
+  close(trees);
+  return rc;
 }
 
 static int clear_dir_at(int dfd, dev_t dev, uid_t owner);
@@ -592,15 +810,23 @@ static int find_conflicts(int up, int old, int now, const char *path,
       } else {
         int in_old = (old >= 0
                       && fstatat(old, e->d_name, &os, AT_SYMLINK_NOFOLLOW) == 0);
+        if (old >= 0 && !in_old && errno != ENOENT) rc = -1;
         int in_now = (now >= 0
                       && fstatat(now, e->d_name, &ns, AT_SYMLINK_NOFOLLOW) == 0);
+        if (now >= 0 && !in_now && errno != ENOENT) rc = -1;
         /* merged with what is below: only its contents can hide anything -
          * unless a commit removed it since, which whatever the session has in
          * it would bring back */
-        descend = (!is_opaque(fd)
+        descend = (rc == 0 && !is_opaque(fd)
                    && (!in_old || S_ISDIR(os.st_mode))
                    && (!in_now || S_ISDIR(ns.st_mode))
                    && (in_now || !in_old));
+        if (descend) {
+          // a directory that is there but cannot be opened is no absent one
+          o = in_old ? open_entry_at(old, e->d_name, O_RDONLY | O_DIRECTORY) : -1;
+          n = in_now ? open_entry_at(now, e->d_name, O_RDONLY | O_DIRECTORY) : -1;
+          if ((in_old && o < 0) || (in_now && n < 0)) rc = -1;
+        }
       }
     }
     /* deactivated, a node takes everything below it out of effect: kept
@@ -622,9 +848,9 @@ static int find_conflicts(int up, int old, int now, const char *path,
       }
     }
     if (rc == 0 && descend) {
-      o = open_entry_at(old, e->d_name, O_RDONLY | O_DIRECTORY);
-      n = open_entry_at(now, e->d_name, O_RDONLY | O_DIRECTORY);
       rc = find_conflicts(fd, o, n, p, out);
+    }
+    if (descend) {
       close_keep_errno(o);
       close_keep_errno(n);
     } else if (rc == 0 && (same = same_entry(old, now, e->d_name)) != 1) {
