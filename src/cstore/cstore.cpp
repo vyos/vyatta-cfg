@@ -22,12 +22,12 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <unistd.h>
 #include <algorithm>
 #include <sstream>
 #include <memory>
 
-#include <apt-pkg/version.h>
-#include <apt-pkg/debversion.h>
+#include <cstore/debversion.h>
 
 #include <cli_cstore.h>
 #include <cstore/cstore.hpp>
@@ -1965,6 +1965,28 @@ Cstore::loadFile(const char *filename)
     // exit handled by assert below
   }
   ASSERT_IN_SESSION;
+  /* the file is compared with the active config and the difference applied
+   * to the working config; both must be the same base, and stay it: no
+   * commit may replace the active config meanwhile */
+  bool locked = false, busy = false;
+  /* a commit can take minutes. a lock that cannot be had at all is not
+   * waited for */
+  for (int i = 0; i < 6000; i++) {
+    if ((locked = getCommitLock(&busy)) || !busy) {
+      break;
+    }
+    usleep(100 * 1000);
+  }
+  if (!locked) {
+    output_user(busy ? "Cannot load config: another commit is in progress\n"
+                : "Cannot load config: the commit lock is not available\n");
+    return false;
+  }
+  if (!sessionCurrent()) {
+    output_user("Cannot load config: the active configuration was changed "
+                "by another session and this session could not be updated\n");
+    return false;
+  }
 
   FILE *fin = fopen(filename, "r");
   if (!fin) {
@@ -2191,7 +2213,7 @@ Cstore::assert_internal(bool cond, const char *fmt, ...)
 bool
 Cstore::sort_func_deb_version(string a, string b)
 {
-  return debVS.CmpVersion(a, b) < 0;
+  return deb_version_cmp(a.c_str(), b.c_str()) < 0;
 }
 
 void
