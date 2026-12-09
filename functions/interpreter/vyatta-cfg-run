@@ -667,7 +667,11 @@ vyatta_config_comment ()
      expanded_api_args+=( $comment )
   fi
   # use the standard run function with the comment expansion
-  output=$(eval "/opt/vyatta/sbin/my_${expanded_api_args[0]} ${expanded_api_args[@]:1}")
+  if test -f "/var/run/vyconf_backend"; then
+    output=$(eval "/usr/libexec/vyos/vyconf/bin/vy_${expanded_api_args[0]} ${expanded_api_args[@]:1}")
+  else
+    output=$(eval "/opt/vyatta/sbin/my_${expanded_api_args[0]} ${expanded_api_args[@]:1}")
+  fi
   vyatta_cfg_print_output "$output"
 }
 
