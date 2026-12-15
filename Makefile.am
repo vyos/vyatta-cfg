@@ -78,6 +78,12 @@ sbin_PROGRAMS += src/vyos-cfg-overlay-helper
 
 src_my_cli_bin_SOURCES = src/cli_bin.cpp
 src_my_cli_shell_api_SOURCES = src/cli_shell_api.cpp
+# run once or more for every CLI command: the library and the C++ runtime
+# are linked in, so that none of it is loaded and relocated at each start.
+# one copy of the runtime only, so the library comes in static too
+CLI_LDFLAGS = -static -static-libstdc++ -static-libgcc
+src_my_cli_bin_LDFLAGS = $(CLI_LDFLAGS)
+src_my_cli_shell_api_LDFLAGS = $(CLI_LDFLAGS)
 # the one privileged binary: no library, nothing but libc
 src_vyos_cfg_overlay_helper_SOURCES = src/vyos-cfg-overlay-helper.c
 src_vyos_cfg_overlay_helper_CFLAGS = -I src -Wall -Wextra -Werror
