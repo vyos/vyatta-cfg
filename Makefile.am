@@ -4,13 +4,12 @@ logrotatedir = /etc/logrotate.d
 defaultdir = /etc/default
 etc_shell_leveldir = $(sysconfdir)/shell/level
 
-AM_CFLAGS = -I src -Wall $(GOBJECT_CFLAGS)
+AM_CFLAGS = -I src -Wall
 AM_CFLAGS += -Werror=format-overflow=1 -Werror=format-truncation=1
 AM_CFLAGS += -Werror=address -Werror=unused-function
 AM_CXXFLAGS = -I src -Wall -Werror -std=gnu++17
 # the CLI runs the overlay helper from wherever it is installed
 AM_CPPFLAGS = -DOVL_HELPER_PATH='"$(sbindir)/vyos-cfg-overlay-helper"'
-AM_CXXFLAGS += $(GOBJECT_CFLAGS)
 AM_YFLAGS = -d -Wno-yacc --name-prefix=yy_`basename $* .y`_
 AM_LFLAGS = --prefix=yy_`basename $* .l`_ -olex.yy.c
 
@@ -32,13 +31,9 @@ src/cparse/cparse_lex.c: src/cparse/cparse_lex.l src/cparse/cparse.cpp
 	flex -P cparse_ -o $@ $<
 
 lib_LTLIBRARIES = src/libvyatta-cfg.la
-src_libvyatta_cfg_la_LIBADD = -lglib-2.0
-src_libvyatta_cfg_la_LIBADD += -lgio-2.0
-src_libvyatta_cfg_la_LIBADD += -lgobject-2.0
 src_libvyatta_cfg_la_LDFLAGS = -version-info 1:0:0
 src_libvyatta_cfg_la_SOURCES = src/cli_parse.y src/cli_def.l src/cli_val.l
 src_libvyatta_cfg_la_SOURCES += src/cli_new.c src/cli_path_utils.c
-src_libvyatta_cfg_la_SOURCES += src/common/unionfs.c
 src_libvyatta_cfg_la_SOURCES += src/cli_val_engine.c src/cli_objects.c
 src_libvyatta_cfg_la_SOURCES += src/cstore/cstore-c.cpp
 src_libvyatta_cfg_la_SOURCES += src/cstore/cstore.cpp
@@ -56,7 +51,6 @@ CLEANFILES += src/cparse/cparse.cpp src/cparse/cparse.h
 CLEANFILES += src/cparse/cparse_lex.c
 BUILT_SOURCES =  src/cli_parse.h src/cli_def.c src/cli_val.c
 LDADD = src/libvyatta-cfg.la
-LDADD += $(GOBJECT_LIBS)
 
 vincludedir = $(includedir)/vyatta-cfg
 vinclude_HEADERS = src/cli_cstore.h
@@ -78,14 +72,18 @@ vninc_HEADERS += src/cnode/cnode-algorithm.hpp
 vpincdir = $(vincludedir)/cparse
 vpinc_HEADERS = src/cparse/cparse.hpp
 
-sbin_PROGRAMS = src/dump
-sbin_PROGRAMS += src/my_cli_bin
+sbin_PROGRAMS = src/my_cli_bin
 sbin_PROGRAMS += src/my_cli_shell_api
 sbin_PROGRAMS += src/vyos-cfg-overlay-helper
 
-src_dump_SOURCES = src/dump_session.c
 src_my_cli_bin_SOURCES = src/cli_bin.cpp
 src_my_cli_shell_api_SOURCES = src/cli_shell_api.cpp
+# run once or more for every CLI command: the library and the C++ runtime
+# are linked in, so that none of it is loaded and relocated at each start.
+# one copy of the runtime only, so the library comes in static too
+CLI_LDFLAGS = -static -static-libstdc++ -static-libgcc
+src_my_cli_bin_LDFLAGS = $(CLI_LDFLAGS)
+src_my_cli_shell_api_LDFLAGS = $(CLI_LDFLAGS)
 # the one privileged binary: no library, nothing but libc
 src_vyos_cfg_overlay_helper_SOURCES = src/vyos-cfg-overlay-helper.c
 src_vyos_cfg_overlay_helper_CFLAGS = -I src -Wall -Wextra -Werror
