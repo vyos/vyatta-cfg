@@ -476,10 +476,18 @@ get_help_text ()
 {
   vyatta_help_text="\\nPossible completions:"
   local print_node_type=$1
-  if test -f "/var/run/vyconf_backend"; then
-    local editlvl=$(${vyconf_bin_dir}/vyconf_cli_compat getEditLevelStr)
-  else
-    local editlvl=$(cli-shell-api getEditLevelStr)
+  local -a node_types=()
+  if [[ $print_node_type -ne 0 ]] && (( ${#COMP_WORDS[@]} >= 2 )) &&
+     [[ $COMP_CWORD -ne 0 ]] && (( ${#_get_help_text_items[@]} > 0 )); then
+    if test -f "/var/run/vyconf_backend"; then
+      local editlvl=$(${vyconf_bin_dir}/vyconf_cli_compat getEditLevelStr)
+    else
+      local editlvl=$(cli-shell-api getEditLevelStr)
+      # one process for all items instead of one per item
+      local -a parent=( ${editlvl} ${api_args[@]:1:$[${comp_cword}-1]} )
+      readarray -t node_types < <(cli-shell-api getNodeTypes -- \
+        ${#parent[@]} "${parent[@]}" "${_get_help_text_items[@]}")
+    fi
   fi
 
   local node=0;
@@ -493,7 +501,7 @@ get_help_text ()
         if test -f "/var/run/vyconf_backend"; then
           local nodeType=$(${vyconf_bin_dir}/vyconf_cli_compat getNodeType ${editlvl} ${api_args[@]:1:$[${comp_cword}-1]} "${_get_help_text_items[idx]}")
         else
-          local nodeType=$(cli-shell-api getNodeType ${editlvl} ${api_args[@]:1:$[${comp_cword}-1]} "${_get_help_text_items[idx]}")
+          local nodeType=${node_types[idx]}
         fi
         case  "$nodeType" in
           tag) vyatta_help_text+="+> " ;;

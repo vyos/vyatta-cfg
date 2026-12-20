@@ -14,6 +14,7 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -281,32 +282,62 @@ isLeaf(Cstore& cstore, const Cpath& args)
   exit(((is_value != "1") && (tag != "1") && (type != "" || is_leaf_typeless)) ? 0 : 1);
 }
 
-static void getNodeType(Cstore& cstore, const Cpath& args) {
+static const char *
+node_type(Cstore& cstore, const Cpath& path)
+{
   MapT<string, string> tmap;
   bool is_leaf_typeless = false;
   tmap["type"] = "";
-  cstore.getParsedTmpl(args, tmap, 0);
+  cstore.getParsedTmpl(path, tmap, 0);
   string is_value = tmap["is_value"];
   string tag = tmap["tag"];
   string type = tmap["type"];
   string multi = tmap["multi"];
   vector<string> tcnodes;
-  cstore.tmplGetChildNodes(args, tcnodes);
+  cstore.tmplGetChildNodes(path, tcnodes);
   if (tcnodes.size() == 0) {
     // typeless leaf node
     is_leaf_typeless = true;
   }
   if (tag == "1") {
-    printf("tag");
+    return "tag";
   } else if (!((is_value != "1") && (tag != "1") && (type != "" || is_leaf_typeless))) {
-    printf("non-leaf");
+    return "non-leaf";
   } else if (multi == "1") {
-    printf("multi");
-  } else {
-    printf("leaf");
+    return "multi";
+  }
+  return "leaf";
+}
+
+static void getNodeType(Cstore& cstore, const Cpath& args) {
+  printf("%s", node_type(cstore, args));
+  exit(0);
+}
+
+/* outputs the node type of each child of a path, one per line, from a
+ * single process. arguments: the number of path components, the path,
+ * then the children.
+ */
+static void
+getNodeTypes(Cstore& cstore, const Cpath& args)
+{
+  char *end = NULL;
+  errno = 0;
+  unsigned long plen = strtoul(args[0], &end, 10);
+  if (errno || !args[0][0] || *end || plen > args.size() - 1) {
+    fprintf(stderr, "Invalid path length\n");
+    exit(1);
+  }
+  Cpath path;
+  for (size_t i = 1; i <= plen; i++) {
+    path.push(args[i]);
+  }
+  for (size_t i = plen + 1; i < args.size(); i++) {
+    path.push(args[i]);
+    printf("%s\n", node_type(cstore, path));
+    path.pop();
   }
   exit(0);
-  
 }
 
 /* same as listNodes() in Perl API.
@@ -666,6 +697,7 @@ static OpT ops[] = {
   OP(isLeaf, -1, NULL, 1, "Must specify config path", NULL),
   OP(isValue, -1, NULL, 1, "Must specify config path", NULL),
   OP(getNodeType, -1, NULL, 1, "Must specify config path", NULL),
+  OP(getNodeTypes, -1, NULL, 1, "Must specify path length", NULL),
 
   OP(returnValue, -1, NULL, 1, "Must specify config path", NULL),
   OP(returnActiveValue, -1, NULL, 1, "Must specify config path", NULL),
