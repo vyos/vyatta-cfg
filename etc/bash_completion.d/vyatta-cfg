@@ -1070,9 +1070,12 @@ vyatta_config_complete ()
   # only do this for the second comp
   local nodeType="non-leaf"
   if [[ ${#api_args[@]} -gt 2 ]]; then
+    # node types are looked up from the root, the arguments from the edit level
     if test -f "/var/run/vyconf_backend"; then
+      local editlvl=$(${vyconf_bin_dir}/vyconf_cli_compat getEditLevelStr)
       nodeType=$(${vyconf_bin_dir}/vyconf_cli_compat getNodeType ${editlvl} ${api_args[@]:1:$[${comp_cword}-1]})
     else
+      local editlvl=$(cli-shell-api getEditLevelStr)
       nodeType=$(cli-shell-api getNodeType ${editlvl} ${api_args[@]:1:$[${comp_cword}-1]})
     fi
   fi
