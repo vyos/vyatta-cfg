@@ -142,6 +142,18 @@ getCompletionEnv(Cstore& cstore, const Cpath& args)
   printf("%s", env.c_str());
 }
 
+/* outputs each component of a completion path, one per line, with node
+ * names expanded from the prefixes they were typed as */
+static void
+expandCompletionPath(Cstore& cstore, const Cpath& args)
+{
+  vector<string> expanded;
+  cstore.expandCompletionPath(args, expanded);
+  for (size_t i = 0; i < expanded.size(); i++) {
+    printf("%s\n", expanded[i].c_str());
+  }
+}
+
 /* outputs a string */
 static void
 getEditLevelStr(Cstore& cstore, const Cpath& args)
@@ -673,6 +685,7 @@ static OpT ops[] = {
   OP(editLevelAtRoot, 0, "No argument expected", -1, NULL, true),
   OP(getCompletionEnv, -1, NULL,
      2, "Must specify command and at least one component", true),
+  OP(expandCompletionPath, -1, NULL, 1, "Must specify command", true),
   OP(getEditLevelStr, 0, "No argument expected", -1, NULL, true),
 
   OP(markSessionUnsaved, 0, "No argument expected", -1, NULL, NULL),

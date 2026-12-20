@@ -796,6 +796,16 @@ vyatta_config_expand_compwords ()
     local -a _cli_shell_api_comp_values=()
     local -a _cli_shell_api_hitems=()
     local -a _cli_shell_api_hstrs=()
+    if ! test -f "/var/run/vyconf_backend"; then
+      # all words from one process instead of one process per word
+      local -a words=()
+      readarray -t words < <(cli-shell-api expandCompletionPath -- "$cmd" "${@:2}")
+      if (( ${#words[@]} == $# )); then
+        expanded_api_args=( "${words[@]}" )
+        return
+      fi
+      # e.g. a word with a newline in it: expand word by word below
+    fi
     local -a path=( "$cmd" )
     for arg in "${@:2}"; do
         _cli_shell_api_comp_values=()

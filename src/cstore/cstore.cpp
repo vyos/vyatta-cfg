@@ -634,40 +634,20 @@ Cstore::getAllowedVarRef(string& astr){
   return;
 }
 
-/* set "env" arg to the environment string needed for "completion".
- * return true if successful.
- *
- * note: comps must have at least 2 components, the "command" and the
- *       first path element (which can be empty string).
+/* the part of completion that does not depend on the command output of
+ * "allowed" or "enumeration": parse the path up to the last component and,
+ * if the last component is a node name (not a value), collect the sorted
+ * names it is a prefix of. cfg and tmpl paths are left appended with pcomps,
+ * def is left empty at the root. returns false for an invalid path.
  */
 bool
-Cstore::getCompletionEnv(const Cpath& comps, string& env)
+Cstore::complete_node_names(const Cpath& pcomps, const string& last_comp,
+                            bool exists_only, tr1::shared_ptr<Ctemplate>& def,
+                            vector<string>& comp_vals, bool& last_comp_val)
 {
-  ASSERT_IN_SESSION;
-
-  string cmd = comps[0];
-  string last_comp = comps.back();
-  Cpath pcomps;
-  for (size_t i = 1; i < (comps.size() - 1); i++) {
-    pcomps.push(comps[i]);
-  }
-
-  bool exists_only = (cmd == "delete" || cmd == "show"
-                      || cmd == "comment" || cmd == "activate"
-                      || cmd == "deactivate");
-
-  /* at this point, pcomps contains the command line arguments minus the
-   * "command" and the last one.
-   */
-  #if __GNUC__ < 6
-  auto_ptr<SavePaths> save(create_save_paths());
-  #else
-  unique_ptr<SavePaths> save(create_save_paths());
-  #endif
   bool is_typeless = true;
   bool is_leaf_value = false;
   bool is_value = false;
-  tr1::shared_ptr<Ctemplate> def;
   if (pcomps.size() > 0) {
     def = get_parsed_tmpl(pcomps, false);
     if (!def.get()) {
@@ -698,11 +678,7 @@ Cstore::getCompletionEnv(const Cpath& comps, string& env)
     return false;
   }
 
-  vector<string> comp_vals;
-  string comp_string;
-  string comp_help;
-  vector<pair<string, string> > help_pairs;
-  bool last_comp_val = true;
+  last_comp_val = true;
   if (is_typeless || is_value) {
     /* path so far is at a typeless node OR a tag value (tag already
      * checked above):
@@ -737,6 +713,97 @@ Cstore::getCompletionEnv(const Cpath& comps, string& env)
     }
     sort(comp_vals.begin(), comp_vals.end());
 
+    // last comp is not value
+    last_comp_val = false;
+  }
+  return true;
+}
+
+/* expand each component of a completion path to the one node name it is a
+ * prefix of, as the completion script did with one getCompletionEnv call
+ * per component. a value, or a component matching several or no names, is
+ * kept as typed. comps[0] is the command.
+ */
+void
+Cstore::expandCompletionPath(const Cpath& comps, vector<string>& expanded)
+{
+  ASSERT_IN_SESSION;
+
+  expanded.clear();
+  if (comps.size() == 0) {
+    return;
+  }
+  string cmd = comps[0];
+  bool exists_only = (cmd == "delete" || cmd == "show"
+                      || cmd == "comment" || cmd == "activate"
+                      || cmd == "deactivate");
+  expanded.push_back(cmd);
+  Cpath pcomps;
+  for (size_t i = 1; i < comps.size(); i++) {
+    string comp = comps[i];
+    vector<string> names;
+    bool last_comp_val = true;
+    bool valid;
+    {
+      #if __GNUC__ < 6
+      auto_ptr<SavePaths> save(create_save_paths());
+      #else
+      unique_ptr<SavePaths> save(create_save_paths());
+      #endif
+      tr1::shared_ptr<Ctemplate> def;
+      valid = complete_node_names(pcomps, comp, exists_only, def, names,
+                                  last_comp_val);
+    }
+    if (valid && !last_comp_val && names.size() == 1) {
+      comp = names[0];
+    }
+    expanded.push_back(comp);
+    pcomps.push(comp);
+  }
+}
+
+/* set "env" arg to the environment string needed for "completion".
+ * return true if successful.
+ *
+ * note: comps must have at least 2 components, the "command" and the
+ *       first path element (which can be empty string).
+ */
+bool
+Cstore::getCompletionEnv(const Cpath& comps, string& env)
+{
+  ASSERT_IN_SESSION;
+
+  string cmd = comps[0];
+  string last_comp = comps.back();
+  Cpath pcomps;
+  for (size_t i = 1; i < (comps.size() - 1); i++) {
+    pcomps.push(comps[i]);
+  }
+
+  bool exists_only = (cmd == "delete" || cmd == "show"
+                      || cmd == "comment" || cmd == "activate"
+                      || cmd == "deactivate");
+
+  /* at this point, pcomps contains the command line arguments minus the
+   * "command" and the last one.
+   */
+  #if __GNUC__ < 6
+  auto_ptr<SavePaths> save(create_save_paths());
+  #else
+  unique_ptr<SavePaths> save(create_save_paths());
+  #endif
+  tr1::shared_ptr<Ctemplate> def;
+  vector<string> comp_vals;
+  bool last_comp_val = true;
+  if (!complete_node_names(pcomps, last_comp, exists_only, def, comp_vals,
+                           last_comp_val)) {
+    return false;
+  }
+
+  string comp_string;
+  string comp_help;
+  vector<pair<string, string> > help_pairs;
+  if (!last_comp_val) {
     /* loop below calls get_parsed_tmpl(), which takes the whole path.
      * so need to save current paths and reset them before (and restore them
      * after).

@@ -160,6 +160,7 @@ public:
   };
   // completion-related
   bool getCompletionEnv(const Cpath& comps, string& env);
+  void expandCompletionPath(const Cpath& comps, vector<string>& expanded);
   void getEditLevel(Cpath& comps) {
     get_edit_level(comps);
   };
@@ -477,6 +478,9 @@ private:
     string dummy;
     return get_parsed_tmpl(path_comps, validate_vals, dummy);
   };
+  bool complete_node_names(const Cpath& pcomps, const string& last_comp,
+                           bool exists_only, tr1::shared_ptr<Ctemplate>& def,
+                           vector<string>& comp_vals, bool& last_comp_val);
   tr1::shared_ptr<Ctemplate> validate_act_deact(const Cpath& path_comps,
                                                 const char *op);
   bool validate_rename_copy(const Cpath& args, const char *op);
