@@ -2866,15 +2866,23 @@ UnionfsCstore::normalize_active_perms(const FsPath& root)
     }
     for (size_t i = 0; i < paths.size(); i++) {
       const char *cp = paths[i].c_str();
-      bool is_dir = path_is_directory(cp);
-      mode_t mode = (is_dir ? (S_ISGID | 02775) : 0664);
-      bool group_set = (gid == (gid_t) -1
-                        || chown(cp, (uid_t) -1, gid) == 0);
+      struct stat st;
+      if (stat(cp, &st) != 0) {
+        output_internal("cannot make [%s] writable by the configuration "
+                        "group [%s]\n", cp, strerror(errno));
+        return false;
+      }
+      mode_t mode = (S_ISDIR(st.st_mode) ? (S_ISGID | 02775) : 0664);
+      bool group_ok = (gid == (gid_t) -1 || st.st_gid == gid);
+      if (group_ok && (st.st_mode & 07777) == mode) {
+        // already as required
+        continue;
+      }
+      bool group_set = (group_ok || chown(cp, (uid_t) -1, gid) == 0);
       bool mode_set = (chmod(cp, mode) == 0);
       if (!group_set || !mode_set) {
         // we may not own every node; fine if it already is as required
         int err = errno;
-        struct stat st;
         if (stat(cp, &st) != 0 || (gid != (gid_t) -1 && st.st_gid != gid)
             || (st.st_mode & 07777) != mode) {
           output_internal("cannot make [%s] writable by the configuration "
