@@ -2583,7 +2583,9 @@ UnionfsCstore::recursive_copy_dir(const FsPath& src, const FsPath& dst,
     const string oname = di->path().string();
     string nname = oname;
     nname.replace(0, src_str.length(), dst_str);
-    if (path_is_directory(oname.c_str())) {
+    // the directory listing already gives the type, without a stat()
+    std::error_code ec;
+    if (di->is_directory(ec)) {
       fs::create_directory(nname);
     } else {
       if (filter_dot_entries) {
